@@ -405,7 +405,10 @@ def install_scene(source, engine, name):
         shutil.copytree(source, staging, ignore=ignore_generated)
         if not (staging / entry.name).is_file():
             unpack(source / "scene.pkg", staging)
-        scene = read_json(staging / entry.name)
+        scene_file = (staging / entry.name).resolve()
+        if scene_file.parent != staging.resolve():
+            raise ValueError("The Scene file must be a JSON file in the project root")
+        scene = read_json(scene_file)
         add_panel(scene, metadata)
         for key in list(metadata):
             if key.casefold() == "workshopid":
@@ -418,7 +421,7 @@ def install_scene(source, engine, name):
         write_json(model, {
             "instanced": True, "material": "materials/util/solidlayer_instance.json", "solidlayer": True,
         })
-        write_json(staging / entry.name, scene)
+        write_json(scene_file, scene)
         write_json(staging / "project.json", metadata)
         staging.rename(destination)
     return destination / entry.name
