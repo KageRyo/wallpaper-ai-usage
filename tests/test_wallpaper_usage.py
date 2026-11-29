@@ -239,8 +239,9 @@ class CommandTests(unittest.TestCase):
                 ("monitor", "Monitor0 -control openWallpaper"),
                 ("powershell", "/bin/sh"), ("codex", "/tmp/sh"), ("codex", "codex"),
             ):
+                path = write_config(folder, **{key: value})
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                    load_config(write_config(folder, **{key: value}))
+                    load_config(path)
 
     def test_refuses_panel_text_that_could_end_the_raw_properties(self):
         config = {"monitor": "Monitor0", "engineWindows": r"C:\Wallpaper Engine", "powershell": "/c/powershell.exe"}

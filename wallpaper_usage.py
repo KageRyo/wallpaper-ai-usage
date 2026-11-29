@@ -22,7 +22,7 @@ from scene import PREFIX, PROVIDERS, WINDOWS, install_scene, read_json, write_js
 
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "wallpaper-ai-usage/config.json"
 INTERVAL_SECONDS = 12
-MONITOR = re.compile(r"Monitor[0-9]+")
+MONITOR = re.compile(r"Monitor\d+", re.ASCII)
 # Panel keys and values that may go on the Wallpaper Engine command line.
 PANEL_TEXT = re.compile(r"[\w %:/-]*", re.ASCII)
 # PowerShell also ends a single-quoted string at typographic single quotes.
@@ -35,6 +35,10 @@ def windows_path(path):
 
 def is_engine(folder):
     return (folder / "wallpaper64.exe").is_file() or (folder / "wallpaper32.exe").is_file()
+
+
+def is_program(path, name):
+    return isinstance(path, str) and os.path.isabs(path) and Path(path).name == name
 
 
 def load_config(path):
@@ -53,12 +57,10 @@ def load_config(path):
         raise ValueError(f"Invalid Windows path for Wallpaper Engine: {windows!r}")
     if not MONITOR.fullmatch(config["monitor"]):
         raise ValueError(f"Invalid monitor in {path}")
-    for key, name in (("powershell", "powershell.exe"), ("codex", "codex")):
-        program = config.get(key)
-        if key == "codex" and program is None:
-            continue
-        if not isinstance(program, str) or not os.path.isabs(program) or Path(program).name != name:
-            raise ValueError(f"Expected {key} to be an absolute path to {name}")
+    if not is_program(config.get("powershell"), "powershell.exe"):
+        raise ValueError("Expected powershell to be an absolute path to powershell.exe")
+    if config.get("codex") is not None and not is_program(config["codex"], "codex"):
+        raise ValueError("Expected codex to be an absolute path to codex")
     return config
 
 
@@ -320,11 +322,11 @@ def statusline(args):
         except BrokenPipeError:
             # The next command exited without reading its input.
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 0
+        return
     if args.and_run is not None:
         # Older settings passed a shell command here. It is never run.
         print("Wallpaper AI Usage: run the hooks command again to update this status line")
-        return 0
+        return
     parts = []
     reading = normalize(windows)
     for name, title in (("five", "5h"), ("week", "7d")):
@@ -333,7 +335,6 @@ def statusline(args):
             parts.append(f"{title} {percent}%")
     if parts:
         print("Claude | " + " | ".join(parts))
-    return 0
 
 
 def main():
@@ -364,7 +365,7 @@ def main():
         elif args.command == "hooks":
             hook_examples(args.config, args.claude_command)
         elif args.command == "statusline":
-            return statusline(args)
+            statusline(args)
         elif args.command == "claude":
             refresh(args.config, "claude", json.loads(args.windows))
         else:
