@@ -1,17 +1,25 @@
+import base64
 from datetime import datetime
 import json
 from pathlib import Path
+import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scene import FONT, PREFIX, SETTINGS, add_panel, install_scene, unpack
-from wallpaper_usage import active, claude_windows, display_fields, normalize
+from wallpaper_usage import (
+    active, apply_properties, claude_windows, display_fields, load_config, normalize, powershell_literal,
+)
 
 
 NODE = shutil.which("node")
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
+SCRIPT = Path(__file__).resolve().parents[1] / "wallpaper_usage.py"
 # Runs the panel's layout script against stand-ins for Wallpaper Engine's layers.
 LAYOUT_HARNESS = r"""
 const [source, names, properties] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -38,6 +46,28 @@ def vector(value):
     if isinstance(value, dict):
         return [round(value[axis], 4) for axis in "xyz"]
     return [round(float(part), 4) for part in value.split()]
+
+
+def write_config(folder, **changes):
+    engine = folder / "engine"
+    engine.mkdir(exist_ok=True)
+    (engine / "wallpaper64.exe").touch()
+    config = {
+        "engine": str(engine), "engineWindows": r"C:\Wallpaper Engine", "monitor": "Monitor0",
+        "scene": r"C:\Wallpaper Engine\projects\myprojects\copy\scene.json",
+        "powershell": "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "codex": "/usr/local/bin/codex",
+    }
+    path = folder / "config.json"
+    path.write_text(json.dumps({**config, **changes}))
+    return path
+
+
+def run_script(config, *args, payload=b""):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--config", str(config), *args],
+        input=payload, capture_output=True, check=True, timeout=30,
+    )
 
 
 def package_content(name, data):
@@ -196,6 +226,70 @@ class UsageTests(unittest.TestCase):
             }}))
             self.assertTrue(active(config))
             self.assertFalse(active(dict(config, monitor="Monitor0")))
+
+
+class CommandTests(unittest.TestCase):
+    def test_config_refuses_values_install_would_not_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            self.assertEqual(load_config(write_config(folder, codex=None))["monitor"], "Monitor0")
+            for key, value in (
+                ("engine", "/etc"), ("engine", "engine"),
+                ("engineWindows", "C:\\Wallpaper Engine\nStart-Process calc"), ("engineWindows", "Wallpaper Engine"),
+                ("monitor", "Monitor0 -control openWallpaper"),
+                ("powershell", "/bin/sh"), ("codex", "/tmp/sh"), ("codex", "codex"),
+            ):
+                path = write_config(folder, **{key: value})
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    load_config(path)
+
+    def test_refuses_panel_text_that_could_end_the_raw_properties(self):
+        config = {"monitor": "Monitor0", "engineWindows": r"C:\Wallpaper Engine", "powershell": "/c/powershell.exe"}
+        now = int(datetime(2026, 10, 25, 13, 10).timestamp())
+        state = {
+            "codex": {"five": {"percent": 12, "reset": now + 600}, "week": {"percent": 40, "reset": now + 9 * 86400}},
+            "claude": {"five": {"percent": 3, "reset": now - 60}},
+        }
+        with mock.patch("wallpaper_usage.subprocess.run") as run:
+            apply_properties(config, display_fields(state, now))
+            run.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "unexpected panel text"):
+                apply_properties(config, {PREFIX + "codexfive": "1%)~END -control openWallpaper -file C:\\x"})
+            run.assert_called_once()
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell parses the quoted text")
+    def test_powershell_literal_keeps_every_quote_inside_the_string(self):
+        values = ["C:\\Bob\u2019; Write-Output injected; \u2019", "C:\\it's", "C:\\a\u2018b\u201ac\u201bd"]
+        code = (
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n"
+            f"[Console]::Out.Write(@({', '.join(map(powershell_literal, values))}) -join [char]10)"
+        )
+        encoded = base64.b64encode(code.encode("utf-16le")).decode("ascii")
+        result = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True, check=True, timeout=60,
+        )
+        self.assertEqual(result.stdout.decode("utf-8").split("\n"), values)
+
+    def test_existing_status_line_runs_in_its_own_shell_with_the_same_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            received = folder / "received.json"
+            existing = f'input=$(cat); printf %s "$input" > {shlex.quote(str(received))}'
+            hooks = run_script(write_config(folder), "hooks", "--claude-command", existing).stdout.decode()
+            command = json.loads(hooks.split("Claude Code settings.json\n", 1)[1])["statusLine"]["command"]
+            payload = json.dumps({"session_name": "測試 'quoted'"}, ensure_ascii=False).encode()
+            subprocess.run(["sh", "-c", command], input=payload, check=True, timeout=30)
+            self.assertEqual(received.read_bytes(), payload)
+
+    def test_never_runs_an_and_run_argument(self):
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / "ran"
+            result = run_script(
+                Path(temp) / "config.json", "statusline", "--and-run", f"touch {shlex.quote(str(marker))}", payload=b"{}",
+            )
+            self.assertIn(b"hooks command", result.stdout)
+            self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

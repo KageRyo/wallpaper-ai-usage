@@ -22,10 +22,46 @@ from scene import PREFIX, PROVIDERS, WINDOWS, install_scene, read_json, write_js
 
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "wallpaper-ai-usage/config.json"
 INTERVAL_SECONDS = 12
+MONITOR = re.compile(r"Monitor\d+", re.ASCII)
+# Panel keys and values that may go on the Wallpaper Engine command line.
+PANEL_TEXT = re.compile(r"[\w %:/-]*", re.ASCII)
+# PowerShell also ends a single-quoted string at typographic single quotes.
+POWERSHELL_QUOTES = "'\u2018\u2019\u201a\u201b"
 
 
 def windows_path(path):
     return subprocess.check_output(["wslpath", "-w", str(path)], text=True, timeout=5).strip()
+
+
+def is_engine(folder):
+    return (folder / "wallpaper64.exe").is_file() or (folder / "wallpaper32.exe").is_file()
+
+
+def is_program(path, name):
+    return isinstance(path, str) and os.path.isabs(path) and Path(path).name == name
+
+
+def load_config(path):
+    """Read the configuration and refuse values that install would not write."""
+    config = read_json(path)
+    if not isinstance(config, dict):
+        raise ValueError(f"Invalid configuration in {path}")
+    for key in ("engine", "engineWindows", "monitor", "scene"):
+        if not isinstance(config.get(key), str):
+            raise ValueError(f"Invalid {key} in {path}")
+    engine = Path(config["engine"])
+    if not engine.is_absolute() or not is_engine(engine):
+        raise ValueError(f"No Wallpaper Engine installation at {engine}")
+    windows = config["engineWindows"]
+    if not PureWindowsPath(windows).is_absolute() or re.search(r'[<>"|?*\x00-\x1f]', windows):
+        raise ValueError(f"Invalid Windows path for Wallpaper Engine: {windows!r}")
+    if not MONITOR.fullmatch(config["monitor"]):
+        raise ValueError(f"Invalid monitor in {path}")
+    if not is_program(config.get("powershell"), "powershell.exe"):
+        raise ValueError("Expected powershell to be an absolute path to powershell.exe")
+    if config.get("codex") is not None and not is_program(config["codex"], "codex"):
+        raise ValueError("Expected codex to be an absolute path to codex")
+    return config
 
 
 def active(config):
@@ -142,12 +178,15 @@ def display_fields(state, now):
     return values
 
 
+def powershell_literal(value):
+    return "'" + "".join(char * 2 if char in POWERSHELL_QUOTES else char for char in value) + "'"
+
+
 def apply_properties(config, values):
+    if not all(PANEL_TEXT.fullmatch(text) for pair in values.items() for text in pair):
+        raise ValueError("Refusing unexpected panel text")
     # Wallpaper Engine reads RAW delimiters from the Windows command line.
     # WSL's direct argv conversion escapes the embedded JSON quotes.
-    def quoted(value):
-        return "'" + value.replace("'", "''") + "'"
-
     data = json.dumps(values, separators=(",", ":"))
     arguments = f'-control applyProperties -location {config["monitor"]} -properties RAW~({data})~END'
     code = f"""
@@ -155,10 +194,10 @@ $ProgressPreference = 'SilentlyContinue'
 $process = Get-Process -Name wallpaper64,wallpaper32 -ErrorAction SilentlyContinue | Select-Object -First 1
 if (!$process) {{ exit 1 }}
 $start = New-Object System.Diagnostics.ProcessStartInfo
-$start.FileName = Join-Path {quoted(config["engineWindows"])} ($process.ProcessName + '.exe')
+$start.FileName = Join-Path {powershell_literal(config["engineWindows"])} ($process.ProcessName + '.exe')
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
-$start.Arguments = {quoted(arguments)}
+$start.Arguments = {powershell_literal(arguments)}
 $run = [System.Diagnostics.Process]::Start($start)
 $run.WaitForExit()
 exit $run.ExitCode
@@ -171,7 +210,7 @@ exit $run.ExitCode
 
 
 def refresh(config_file, provider, windows=None, force=False):
-    config = read_json(config_file)
+    config = load_config(config_file)
     if not active(config):
         return "Apply the copied wallpaper on the configured monitor first"
 
@@ -222,10 +261,10 @@ def install(args):
         raise ValueError(f"A configuration already exists at {destination}")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.name):
         raise ValueError("Use a project name with lowercase letters, digits and hyphens")
-    if not re.fullmatch(r"Monitor[0-9]+", args.monitor):
+    if not MONITOR.fullmatch(args.monitor):
         raise ValueError("Use a Wallpaper Engine monitor location, such as Monitor0")
     engine = args.engine.resolve()
-    if not (engine / "wallpaper64.exe").is_file() and not (engine / "wallpaper32.exe").is_file():
+    if not is_engine(engine):
         raise ValueError("Select the Wallpaper Engine installation folder")
     if not (engine / "projects/myprojects").is_dir():
         raise ValueError("Open the Wallpaper Engine editor once to create projects/myprojects")
@@ -249,7 +288,7 @@ def install(args):
 
 
 def hook_examples(config, claude_command):
-    read_json(config)
+    load_config(config)
     path = shlex.join([sys.executable, str(Path(__file__).resolve()), "--config", str(config)])
     hook = {"type": "command", "command": f"{path} codex", "timeout": 15, "async": True}
     print("Codex hooks.json")
@@ -257,12 +296,13 @@ def hook_examples(config, claude_command):
     print("\nClaude Code settings.json")
     command = f"{path} statusline"
     if claude_command:
-        command += f" --and-run {shlex.quote(claude_command)}"
+        # Claude Code's shell runs the existing command as before, with the same input.
+        command += f" --pass-input | {{ {claude_command}\n}}"
     print(json.dumps({"statusLine": {"type": "command", "command": command}}, indent=2))
 
 
 def statusline(args):
-    raw = sys.stdin.read()
+    raw = sys.stdin.buffer.read()
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -275,8 +315,18 @@ def statusline(args):
             [*command, json.dumps(windows)], start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-    if args.and_run:
-        return subprocess.run(args.and_run, input=raw, text=True, shell=True).returncode
+    if args.pass_input:
+        try:
+            sys.stdout.buffer.write(raw)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            # The next command exited without reading its input.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return
+    if args.and_run is not None:
+        # Older settings passed a shell command here. It is never run.
+        print("Wallpaper AI Usage: run the hooks command again to update this status line")
+        return
     parts = []
     reading = normalize(windows)
     for name, title in (("five", "5h"), ("week", "7d")):
@@ -285,7 +335,6 @@ def statusline(args):
             parts.append(f"{title} {percent}%")
     if parts:
         print("Claude | " + " | ".join(parts))
-    return 0
 
 
 def main():
@@ -305,7 +354,8 @@ def main():
     claude = commands.add_parser("claude", help=argparse.SUPPRESS)
     claude.add_argument("windows")
     status = commands.add_parser("statusline", help="read Claude Code status line input")
-    status.add_argument("--and-run", help="forward input to your existing status line command")
+    status.add_argument("--pass-input", action="store_true", help="print the input for your existing status line command")
+    status.add_argument("--and-run", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.config = args.config.expanduser().resolve()
 
@@ -315,7 +365,7 @@ def main():
         elif args.command == "hooks":
             hook_examples(args.config, args.claude_command)
         elif args.command == "statusline":
-            return statusline(args)
+            statusline(args)
         elif args.command == "claude":
             refresh(args.config, "claude", json.loads(args.windows))
         else:
