@@ -108,7 +108,7 @@ def codex_windows(command):
             raise TimeoutError("Codex did not return account rate limits")
 
         try:
-            client = {"name": "wallpaper-ai-usage", "version": "0.1.0"}
+            client = {"name": "wallpaper-ai-usage", "version": "0.2.0"}
             send("initialize", id=1, params={"clientInfo": client})
             receive(1)
             send("initialized")
